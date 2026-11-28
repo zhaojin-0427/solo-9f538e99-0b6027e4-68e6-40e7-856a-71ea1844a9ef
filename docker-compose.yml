@@ -1,0 +1,26 @@
+services:
+  assembly:
+    build: .
+    image: leaf-assembly:latest
+    container_name: leaf-assembly
+    ports:
+      - "${ASSEMBLY_PORT:-8000}:8000"
+    environment:
+      ASSEMBLY_DB: /data/assembly.db
+      TZ: Asia/Shanghai
+    volumes:
+      - assembly-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  assembly-data:

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>散叶拼册</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <h1>散叶拼册</h1>
+    <p class="sub">按原叶码顺推/倒推，缝接散叶成卷</p>
+  </header>
+  <main class="narrow">
+    <section class="card">
+      <h2>新立一卷</h2>
+      <form method="post" action="{{ url_for('create') }}" class="inline-form">
+        <label>卷名
+          <input name="name" maxlength="60" placeholder="例如：文选·卷三" required>
+        </label>
+        <button type="submit">建卷</button>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2>在修的卷</h2>
+      {% if volumes %}
+      <table class="table">
+        <thead><tr><th>卷名</th><th>版本</th><th>最近改动</th><th></th></tr></thead>
+        <tbody>
+        {% for v in volumes %}
+          <tr>
+            <td><a href="{{ url_for('volume_page', volume_id=v.id) }}">{{ v.name }}</a></td>
+            <td class="mono">r{{ v.revision }}</td>
+            <td class="mono muted">{{ v.updated_at }}</td>
+            <td class="right">
+              <form method="post" action="{{ url_for('delete', volume_id=v.id) }}"
+                    onsubmit="return confirm('确定删除这一卷？册序与提交记录都会移除。');">
+                <button class="ghost danger" type="submit">删除</button>
+              </form>
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <p class="muted">还没有在修的卷。先建一卷，再把散叶逐叶录入。</p>
+      {% endif %}
+    </section>
+  </main>
+</body>
+</html>

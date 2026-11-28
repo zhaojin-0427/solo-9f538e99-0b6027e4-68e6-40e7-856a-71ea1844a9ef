@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ volume.name }} · 散叶拼册</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <a class="back" href="{{ url_for('index') }}">← 卷目</a>
+      <h1>{{ volume.name }}</h1>
+      <p class="sub">
+        当前版本 <span class="mono" id="saved-revision">r{{ volume.revision }}</span>
+        · 本窗口基线 <span class="mono" id="base-revision">r{{ volume.revision }}</span>
+      </p>
+    </div>
+    <div class="actions">
+      <button id="reload" class="ghost" type="button">取最新册序</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="column">
+      <div class="card">
+        <h2>录入散叶</h2>
+        <p class="muted small">标识须唯一；原叶码能辨认才填，须为正整数，留空表示暂无线索。</p>
+        <form id="add-leaf-form" class="stack">
+          <label>散叶标识
+            <input id="new-label" maxlength="60" placeholder="例如：甲、乙、天头残片一" autocomplete="off">
+          </label>
+          <label>原叶码（可空）
+            <input id="new-code" inputmode="numeric" pattern="[0-9]*" placeholder="正整数">
+          </label>
+          <button type="submit">加入待提交</button>
+        </form>
+        <p id="add-leaf-error" class="error small" hidden></p>
+      </div>
+
+      <div class="card">
+        <h2>叶串</h2>
+        <p class="muted small">
+          有原叶码依据的叶串按顺推/倒推显示叶码；无线索的只显示先后。
+          下方预览含本窗口尚未提交的改动。
+        </p>
+        <div id="chains" class="chains"></div>
+      </div>
+    </section>
+
+    <section class="column">
+      <div class="card">
+        <h2>接缝</h2>
+        <p class="muted small">前叶、后叶须为已录入的散叶；相邻两叶的原叶码正好差一。</p>
+        <form id="seam-form" class="stack">
+          <div class="two">
+            <label>前叶
+              <select id="seam-prev"></select>
+            </label>
+            <label>后叶
+              <select id="seam-next"></select>
+            </label>
+          </div>
+          <div class="two">
+            <button type="submit">加入接缝</button>
+            <button type="button" id="seam-swap" class="ghost">前后互换</button>
+          </div>
+        </form>
+
+        <h3>待拆的缝</h3>
+        <div id="draft-seams" class="draft-seams"></div>
+      </div>
+
+      <div class="card">
+        <h2>待提交改动 <span class="badge" id="draft-count">0</span></h2>
+        <p class="muted small">撤错缝与补新缝可放在同一笔里一起提交。</p>
+        <ul id="draft-list" class="draft-list"></ul>
+        <div class="two">
+          <button id="commit" type="button">提交整笔</button>
+          <button id="discard" class="ghost danger" type="button">清空草稿</button>
+        </div>
+        <p id="commit-status" class="small" role="status"></p>
+        <ul id="conflict-list" class="conflicts"></ul>
+      </div>
+
+      <div class="card">
+        <h2>提交记录</h2>
+        <ol id="commits" class="commits"></ol>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    window.VOLUME_ID = {{ volume.id }};
+  </script>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
