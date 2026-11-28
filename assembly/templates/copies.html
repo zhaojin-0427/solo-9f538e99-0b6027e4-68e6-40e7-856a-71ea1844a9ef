@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ volume.name }} · 补配影印</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <a class="back" href="{{ url_for('volume_page', volume_id=volume.id) }}">← 拼册工作台</a>
+      <h1>{{ volume.name }} · 补配影印</h1>
+      <p class="sub">
+        当前版本 <span class="mono" id="saved-revision">r{{ volume.revision }}</span>
+        · 每批最多 <span class="mono">{{ max_quotes }}</span> 份报价，只能整段申请
+      </p>
+    </div>
+    <div class="actions">
+      <button id="reload-copies" class="ghost" type="button">按最新册序重查</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="column">
+      <div class="card">
+        <h2>卷上应有范围</h2>
+        <p class="muted small">
+          先设好这一卷应有的末叶码与补配总预算。第 1 叶到末叶之间，
+          已排定原叶（含推定叶码）和已申请影印的叶码都会从补配范围扣除。
+        </p>
+        <form id="settings-form" class="stack">
+          <div class="two">
+            <label>应有末叶码
+              <input id="copy-last-code" inputmode="numeric" pattern="[0-9]*" placeholder="正整数">
+            </label>
+            <label>总预算（元）
+              <input id="copy-budget" inputmode="numeric" pattern="[0-9]*" placeholder="非负整数">
+            </label>
+          </div>
+          <button type="submit">保存应有范围与预算</button>
+        </form>
+        <p id="settings-status" class="small" role="status"></p>
+      </div>
+
+      <div class="card">
+        <h2>补配范围 <span class="badge" id="missing-count">—</span></h2>
+        <p class="muted small">
+          核算按区间与报价整段计，不逐号扫全卷，也不按预算金额逐元铺表。
+        </p>
+        <dl class="facts" id="copy-facts">
+          <dt>缺叶区间</dt><dd id="missing-ranges">尚未设好应有范围</dd>
+          <dt>已排定叶码</dt><dd id="arranged-ranges">—</dd>
+          <dt>已申请影印</dt><dd id="applied-ranges">—</dd>
+          <dt>已用 / 总预算</dt><dd id="copy-balance">—</dd>
+        </dl>
+        <p id="copy-range-note" class="small muted"></p>
+      </div>
+
+      <div class="card">
+        <h2>填写报价 <span class="badge" id="quote-count">0</span> / {{ max_quotes }}</h2>
+        <p class="muted small">
+          每份报价写明馆名、起叶、止叶和整段价；同一份只能整段申请，不能拆叶。
+        </p>
+        <div id="quote-rows" class="quote-rows"></div>
+        <div class="two">
+          <button id="add-quote" class="ghost" type="button">再加一份报价</button>
+          <button id="plan-copies" type="button">试算最优一组</button>
+        </div>
+        <p id="plan-status" class="small" role="status"></p>
+        <ul id="plan-errors" class="conflicts"></ul>
+      </div>
+    </section>
+
+    <section class="column">
+      <div class="card">
+        <h2>试算结果</h2>
+        <div id="plan-summary" class="plan-summary muted">尚未试算。</div>
+        <ul id="plan-quotes" class="quote-table"></ul>
+        <div id="confirm-wrap" hidden>
+          <div class="two">
+            <button id="confirm-copies" type="button">确认整套申请并记单</button>
+            <button id="clear-plan" class="ghost danger" type="button">清空试算</button>
+          </div>
+          <p id="confirm-status" class="small" role="status"></p>
+          <ul id="confirm-errors" class="conflicts"></ul>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>已发申请 <span class="badge" id="app-count">0</span></h2>
+        <p class="muted small">入账后再复核：已发申请照旧，重算只影响尚未确认的报价。</p>
+        <ol id="applications" class="applications"></ol>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    window.VOLUME_ID = {{ volume.id }};
+    window.MAX_QUOTES = {{ max_quotes }};
+    window.INITIAL_SETTINGS = {{ settings|tojson if settings else 'null' }};
+  </script>
+  <script src="{{ url_for('static', filename='copies.js') }}"></script>
+</body>
+</html>

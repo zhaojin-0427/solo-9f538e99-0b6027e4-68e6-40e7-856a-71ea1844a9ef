@@ -15,7 +15,7 @@ import os
 
 from flask import Flask, jsonify, redirect, render_template, request, url_for
 
-from . import domain, store
+from . import copies, domain, store
 
 
 def create_app(test_config: dict | None = None) -> Flask:
@@ -87,6 +87,23 @@ def create_app(test_config: dict | None = None) -> Flask:
             "volume.html",
             volume=volume,
             commits=store.list_commits(volume_id),
+            copy_settings=store.load_copy_settings(volume_id),
+        )
+
+    @app.get("/volumes/<int:volume_id>/copies")
+    def copies_page(volume_id: int):
+        """补配影印工作台：设末叶码/预算、填报价、确认整套申请。"""
+        volume = store.load_volume(volume_id)
+        if volume is None:
+            return render_template("missing.html"), 404
+        settings = store.load_copy_settings(volume_id)
+        applications = store.load_copy_applications(volume_id)
+        return render_template(
+            "copies.html",
+            volume=volume,
+            settings=settings,
+            applications=applications,
+            max_quotes=copies.MAX_QUOTES,
         )
 
     @app.get("/api/volumes/<int:volume_id>")
@@ -199,6 +216,184 @@ def create_app(test_config: dict | None = None) -> Flask:
                 "revision": result["revision"],
                 "state": result["state"],
             }
+        )
+
+    @app.post("/api/volumes/<int:volume_id>/copy-settings")
+    def api_copy_settings(volume_id: int):
+        volume = store.load_volume(volume_id)
+        if volume is None:
+            return jsonify({"error": "not_found", "message": "这一卷不存在"}), 404
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"error": "bad_request", "message": "必须是 JSON 对象"}), 400
+        last_code = copies.to_int(payload.get("last_code"))
+        if last_code is None or last_code < 1:
+            return (
+                jsonify(
+                    {
+                        "error": "bad_request",
+                        "message": "应有末叶码须为正整数",
+                    }
+                ),
+                400,
+            )
+        budget = copies.to_int(payload.get("budget"))
+        if budget is None or budget < 0:
+            return (
+                jsonify(
+                    {
+                        "error": "bad_request",
+                        "message": "总预算须为非负整数（按元计）",
+                    }
+                ),
+                400,
+            )
+        settings = store.save_copy_settings(volume_id, last_code, budget)
+        return jsonify({"ok": True, "settings": settings})
+
+    @app.get("/api/volumes/<int:volume_id>/copies")
+    def api_copies(volume_id: int):
+        volume = store.load_volume(volume_id)
+        if volume is None:
+            return jsonify({"error": "not_found", "message": "这一卷不存在"}), 404
+        settings = store.load_copy_settings(volume_id)
+        applications = store.load_copy_applications(volume_id)
+        analysis = domain.analyze(volume["state"])
+        arranged = sorted(copies.arranged_codes_from_analysis(analysis))
+        plan = None
+        if settings is not None:
+            with store.db() as conn:
+                plan = store.copy_plan(conn, volume_id, [], settings)
+        return jsonify(
+            {
+                "volume": {"id": volume["id"], "name": volume["name"]},
+                "revision": volume["revision"],
+                "settings": settings,
+                "applications": applications,
+                "arranged_codes": arranged,
+                "plan": plan,
+            }
+        )
+
+    @app.post("/api/volumes/<int:volume_id>/copies/plan")
+    def api_copies_plan(volume_id: int):
+        """按当前册序、已发申请、余额和这批报价算补配方案（不落库）。"""
+        volume = store.load_volume(volume_id)
+        if volume is None:
+            return jsonify({"error": "not_found", "message": "这一卷不存在"}), 404
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"error": "bad_request", "message": "必须是 JSON 对象"}), 400
+        quotes, errors = copies.normalize_quotes(payload.get("quotes"))
+        if errors:
+            return (
+                jsonify(
+                    {
+                        "error": "invalid_quotes",
+                        "message": "报价未通过校验：" + "；".join(e["message"] for e in errors),
+                        "errors": errors,
+                    }
+                ),
+                400,
+            )
+        settings = store.load_copy_settings(volume_id)
+        if settings is None:
+            return (
+                jsonify(
+                    {
+                        "error": "settings_missing",
+                        "message": "请先在卷页设好应有末叶码和总预算，再试算。",
+                    }
+                ),
+                400,
+            )
+        with store.db() as conn:
+            plan = store.copy_plan(conn, volume_id, quotes, settings)
+        if plan is None:
+            return jsonify({"error": "not_found", "message": "这一卷不存在"}), 404
+        return jsonify({"ok": True, "plan": plan})
+
+    @app.post("/api/volumes/<int:volume_id>/copies/confirm")
+    def api_copies_confirm(volume_id: int):
+        """复核整套报价后记单。可补区间变了或余额不足则整笔退回；同一套只回原单。"""
+        volume = store.load_volume(volume_id)
+        if volume is None:
+            return jsonify({"error": "not_found", "message": "这一卷不存在"}), 404
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"error": "bad_request", "message": "必须是 JSON 对象"}), 400
+        quotes, errors = copies.normalize_quotes(payload.get("quotes"))
+        if errors:
+            return (
+                jsonify(
+                    {
+                        "error": "invalid_quotes",
+                        "message": "报价未通过校验：" + "；".join(e["message"] for e in errors),
+                        "errors": errors,
+                    }
+                ),
+                400,
+            )
+        if not quotes:
+            return (
+                jsonify({"error": "bad_request", "message": "至少填写一份报价"}),
+                400,
+            )
+        selected, errors = copies.normalize_indices(payload.get("selected"), len(quotes))
+        if errors:
+            return (
+                jsonify(
+                    {
+                        "error": "bad_selection",
+                        "message": "；".join(e["message"] for e in errors),
+                        "errors": errors,
+                    }
+                ),
+                400,
+            )
+        if not selected:
+            return (
+                jsonify({"error": "bad_request", "message": "请至少选择一份报价"}),
+                400,
+            )
+        plan_token = payload.get("plan_token")
+        if not isinstance(plan_token, str) or not plan_token:
+            return (
+                jsonify(
+                    {
+                        "error": "bad_request",
+                        "message": "缺少试算凭据 plan_token，请先试算再确认",
+                    }
+                ),
+                400,
+            )
+        try:
+            application = store.confirm_copy_application(
+                volume_id, quotes, selected, plan_token
+            )
+        except store.ConflictError as exc:
+            latest = store.load_volume(volume_id)
+            payload_out = {
+                "error": "conflict",
+                "message": "本次申请整笔退回：" + domain.describe_violations(exc.conflicts),
+                "conflicts": exc.conflicts,
+                "applications": store.load_copy_applications(volume_id),
+            }
+            if latest is not None:
+                payload_out["revision"] = latest["revision"]
+            return jsonify(payload_out), 409
+        if application is None:
+            return jsonify({"error": "not_found", "message": "这一卷不存在"}), 404
+        return (
+            jsonify(
+                {
+                    "ok": True,
+                    "duplicate": application["duplicate"],
+                    "application": application,
+                    "applications": application["applications"],
+                }
+            ),
+            200,
         )
 
     @app.get("/healthz")

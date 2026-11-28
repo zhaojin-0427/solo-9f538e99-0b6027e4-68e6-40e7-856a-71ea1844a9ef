@@ -17,6 +17,7 @@
       </p>
     </div>
     <div class="actions">
+      <a class="toolbar-link" href="{{ url_for('copies_page', volume_id=volume.id) }}">补配影印 →</a>
       <button id="reload" class="ghost" type="button">取最新册序</button>
     </div>
   </header>
@@ -49,6 +50,22 @@
     </section>
 
     <section class="column">
+      <div class="card">
+        <h2>补配影印</h2>
+        {% if copy_settings %}
+        <p class="small">
+          应有末叶码 <span class="mono">{{ copy_settings.last_code }}</span>
+          · 总预算 <span class="mono">{{ copy_settings.budget }}</span> 元
+        </p>
+        <p class="muted small">缺叶范围、报价试算与整套申请在补配页处理。</p>
+        {% else %}
+        <p class="muted small">尚未设应有末叶码与总预算；请到补配页设好后再填报价。</p>
+        {% endif %}
+        <a class="toolbar-link" href="{{ url_for('copies_page', volume_id=volume.id) }}">
+          进入补配页 →
+        </a>
+      </div>
+
       <div class="card">
         <h2>接缝</h2>
         <p class="muted small">前叶、后叶须为已录入的散叶；相邻两叶的原叶码正好差一。</p>

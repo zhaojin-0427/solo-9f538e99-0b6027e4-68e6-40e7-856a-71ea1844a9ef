@@ -22,7 +22,7 @@ import time
 from contextlib import contextmanager
 from typing import Any, Iterator
 
-from . import domain
+from . import copies, domain
 
 DB_PATH = os.environ.get("ASSEMBLY_DB", os.path.join(os.path.dirname(__file__), "..", "data", "assembly.db"))
 
@@ -46,6 +46,30 @@ CREATE TABLE IF NOT EXISTS commits (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_commits_volume ON commits(volume_id, id);
+CREATE TABLE IF NOT EXISTS volume_copy_settings (
+    volume_id INTEGER PRIMARY KEY REFERENCES volumes(id),
+    last_code INTEGER NOT NULL,
+    budget INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS copy_applications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    volume_id INTEGER NOT NULL REFERENCES volumes(id),
+    selection_key TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    last_code INTEGER NOT NULL,
+    budget INTEGER NOT NULL,
+    balance_before INTEGER NOT NULL,
+    amount INTEGER NOT NULL,
+    filled_count INTEGER NOT NULL,
+    covered TEXT NOT NULL,
+    selected TEXT NOT NULL,
+    quotes TEXT NOT NULL,
+    plan_token TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(volume_id, selection_key)
+);
+CREATE INDEX IF NOT EXISTS idx_copy_apps_volume ON copy_applications(volume_id, id);
 """
 
 EMPTY_STATE: dict[str, Any] = {"leaves": [], "seams": []}
@@ -182,6 +206,8 @@ def delete_volume(volume_id: int) -> bool:
         with immediate(conn):
             cur = conn.execute("DELETE FROM volumes WHERE id = ?", (volume_id,))
             conn.execute("DELETE FROM commits WHERE volume_id = ?", (volume_id,))
+            conn.execute("DELETE FROM copy_applications WHERE volume_id = ?", (volume_id,))
+            conn.execute("DELETE FROM volume_copy_settings WHERE volume_id = ?", (volume_id,))
             return cur.rowcount > 0
 
 
@@ -610,6 +636,305 @@ def commit(
         "summaries": result["summaries"],
         "analysis": domain.analyze(state),
     }
+
+
+# ---------------------------------------------------------------------------
+# 补配影印：卷上参数、已发申请、方案复核与幂等入账
+# ---------------------------------------------------------------------------
+
+
+def get_copy_settings(conn: sqlite3.Connection, volume_id: int) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT last_code, budget, updated_at FROM volume_copy_settings WHERE volume_id = ?",
+        (volume_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "last_code": row["last_code"],
+        "budget": row["budget"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def load_copy_settings(volume_id: int) -> dict[str, Any] | None:
+    with db() as conn:
+        return get_copy_settings(conn, volume_id)
+
+
+def save_copy_settings(volume_id: int, last_code: int, budget: int) -> dict[str, Any] | None:
+    """保存卷上的应有末叶码与总预算；卷不存在返回 None。"""
+    now = _now()
+    with db() as conn:
+        with immediate(conn):
+            row = conn.execute(
+                "SELECT id FROM volumes WHERE id = ?", (volume_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "INSERT INTO volume_copy_settings (volume_id, last_code, budget, updated_at) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(volume_id) DO UPDATE SET "
+                "last_code = excluded.last_code, budget = excluded.budget, "
+                "updated_at = excluded.updated_at",
+                (volume_id, last_code, budget, now),
+            )
+            return get_copy_settings(conn, volume_id)
+
+
+def _row_to_application(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "volume_id": row["volume_id"],
+        "selection_key": row["selection_key"],
+        "revision": row["revision"],
+        "last_code": row["last_code"],
+        "budget": row["budget"],
+        "balance_before": row["balance_before"],
+        "amount": row["amount"],
+        "filled_count": row["filled_count"],
+        "covered_ranges": json.loads(row["covered"]),
+        "selected": json.loads(row["selected"]),
+        "quotes": json.loads(row["quotes"]),
+        "plan_token": row["plan_token"],
+        "created_at": row["created_at"],
+    }
+
+
+def list_copy_applications(conn: sqlite3.Connection, volume_id: int) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM copy_applications WHERE volume_id = ? ORDER BY id",
+        (volume_id,),
+    ).fetchall()
+    return [_row_to_application(row) for row in rows]
+
+
+def load_copy_applications(volume_id: int) -> list[dict[str, Any]]:
+    with db() as conn:
+        return list_copy_applications(conn, volume_id)
+
+
+def _find_application_by_key(
+    conn: sqlite3.Connection, volume_id: int, key: str
+) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM copy_applications WHERE volume_id = ? AND selection_key = ?",
+        (volume_id, key),
+    ).fetchone()
+    return None if row is None else _row_to_application(row)
+
+
+def _volume_plan_inputs(
+    conn: sqlite3.Connection, volume_id: int
+) -> tuple[dict[str, Any], list[int], list[dict[str, Any]]] | None:
+    """读出复核方案所需的全部依据：册序版本、已排定/推定叶码、已发申请。"""
+    row = conn.execute(
+        "SELECT state, revision FROM volumes WHERE id = ?", (volume_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    state = normalize_state(json.loads(row["state"]))
+    analysis = domain.analyze(state)
+    arranged = copies.arranged_codes_from_analysis(analysis)
+    applications = list_copy_applications(conn, volume_id)
+    return {
+        "revision": row["revision"],
+        "analysis_ok": analysis["ok"],
+        "violations": analysis["violations"],
+    }, arranged, applications
+
+
+def copy_plan(
+    conn: sqlite3.Connection,
+    volume_id: int,
+    quotes: list[dict[str, Any]],
+    settings: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """按当前册序、已发申请与余额算一份补配方案（不落库）。"""
+    inputs = _volume_plan_inputs(conn, volume_id)
+    if inputs is None:
+        return None
+    meta, arranged, applications = inputs
+    settings = settings or get_copy_settings(conn, volume_id)
+    if settings is None:
+        return None
+    plan = copies.build_plan(
+        volume_id=volume_id,
+        last_code=settings["last_code"],
+        budget=settings["budget"],
+        occupied_codes=arranged,
+        applications=applications,
+        quotes=quotes,
+    )
+    plan["settings"] = settings
+    plan["applications"] = applications
+    plan["state_ok"] = meta["analysis_ok"]
+    plan["state_violations"] = meta["violations"]
+    plan["arranged_out_of_range"] = sorted(
+        code for code in arranged if code > settings["last_code"]
+    )
+    return plan
+
+
+def confirm_copy_application(
+    volume_id: int,
+    quotes: list[dict[str, Any]],
+    selected_indices: list[int],
+    plan_token: str,
+) -> dict[str, Any] | None:
+    """复核后入账一组完整报价。
+
+    以入账时的册序、已发申请与余额重算：可补区间变了、或余额不足，都
+    整笔退回并要求重算，已发申请保持原样。同一套报价重复确认只返回原单。
+    """
+    with db() as conn:
+        with immediate(conn):
+            inputs = _volume_plan_inputs(conn, volume_id)
+            if inputs is None:
+                return None
+            meta, arranged, applications = inputs
+
+            selected_quotes = [quotes[index] for index in selected_indices]
+            key = copies.selection_key(volume_id, selected_quotes)
+            existing = _find_application_by_key(conn, volume_id, key)
+            if existing is not None:
+                existing["duplicate"] = True
+                existing["applications"] = applications
+                return existing
+
+            if not meta["analysis_ok"]:
+                raise ConflictError(
+                    [
+                        {
+                            "type": "recompute_needed",
+                            "message": (
+                                "当前册序未通过校验，已排定叶码不可靠，请先在拼册工作台改好再重算："
+                                + domain.describe_violations(meta["violations"])
+                            ),
+                            "reason": "state_invalid",
+                        }
+                    ]
+                )
+
+            settings = get_copy_settings(conn, volume_id)
+            if settings is None:
+                raise ConflictError(
+                    [
+                        {
+                            "type": "recompute_needed",
+                            "message": "卷上还没有应有末叶码和总预算，请先设好再重算",
+                            "reason": "settings_missing",
+                        }
+                    ]
+                )
+
+            plan = copies.build_plan(
+                volume_id=volume_id,
+                last_code=settings["last_code"],
+                budget=settings["budget"],
+                occupied_codes=arranged,
+                applications=applications,
+                quotes=quotes,
+            )
+            if plan["plan_token"] != plan_token:
+                raise ConflictError(
+                    [
+                        {
+                            "type": "recompute_needed",
+                            "message": (
+                                "入账时的册序、已发申请或余额与试算时不同，"
+                                "可补区间或余额已变，请按最新结果重算后再确认。"
+                            ),
+                            "reason": "plan_changed",
+                            "plan": plan,
+                        }
+                    ]
+                )
+            best = plan["selection"]
+            if best is None:
+                raise ConflictError(
+                    [
+                        {
+                            "type": "insufficient_balance",
+                            "message": "余额不足，没有能在预算内整段申请的报价，请重算。",
+                            "reason": "insufficient_balance",
+                            "plan": plan,
+                        }
+                    ]
+                )
+            if list(best["indices"]) != list(selected_indices):
+                raise ConflictError(
+                    [
+                        {
+                            "type": "recompute_needed",
+                            "message": "确认的报价组与按最新依据算出的最优组不一致，请重算后再确认。",
+                            "reason": "selection_changed",
+                            "plan": plan,
+                        }
+                    ]
+                )
+            if best["amount"] > plan["balance"]:
+                raise ConflictError(
+                    [
+                        {
+                            "type": "insufficient_balance",
+                            "message": "余额不足，请重算。",
+                            "reason": "insufficient_balance",
+                            "plan": plan,
+                        }
+                    ]
+                )
+
+            now = _now()
+            conn.execute(
+                "INSERT INTO copy_applications ("
+                "volume_id, selection_key, revision, last_code, budget, "
+                "balance_before, amount, filled_count, covered, selected, "
+                "quotes, plan_token, created_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    volume_id,
+                    key,
+                    meta["revision"],
+                    plan["last_code"],
+                    plan["budget"],
+                    plan["balance"],
+                    best["amount"],
+                    best["filled_count"],
+                    json.dumps(best["covered_ranges"], ensure_ascii=False),
+                    json.dumps(best["quotes"], ensure_ascii=False),
+                    json.dumps(
+                        [
+                            {
+                                "index": quote["index"],
+                                "institution": quote["institution"],
+                                "start": quote["start"],
+                                "end": quote["end"],
+                                "price": quote["price"],
+                                "missing_count": quote["missing_count"],
+                                "covered_ranges": quote["covered_ranges"],
+                            }
+                            for quote in plan["quotes"]
+                        ],
+                        ensure_ascii=False,
+                    ),
+                    plan_token,
+                    now,
+                ),
+            )
+            application_id = conn.execute(
+                "SELECT id FROM copy_applications WHERE volume_id = ? AND selection_key = ?",
+                (volume_id, key),
+            ).fetchone()["id"]
+            row = conn.execute(
+                "SELECT * FROM copy_applications WHERE id = ?", (application_id,)
+            ).fetchone()
+            application = _row_to_application(row)
+            application["duplicate"] = False
+            application["applications"] = list_copy_applications(conn, volume_id)
+            application["plan"] = plan
+            return application
 
 
 def list_commits(volume_id: int, limit: int = 40) -> list[dict[str, Any]]:

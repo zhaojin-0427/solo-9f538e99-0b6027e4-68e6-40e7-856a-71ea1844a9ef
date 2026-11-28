@@ -30,7 +30,8 @@
         <tbody>
         {% for v in volumes %}
           <tr>
-            <td><a href="{{ url_for('volume_page', volume_id=v.id) }}">{{ v.name }}</a></td>
+            <td><a href="{{ url_for('volume_page', volume_id=v.id) }}">{{ v.name }}</a>
+                <a class="muted small" href="{{ url_for('copies_page', volume_id=v.id) }}">补配影印</a></td>
             <td class="mono">r{{ v.revision }}</td>
             <td class="mono muted">{{ v.updated_at }}</td>
             <td class="right">
